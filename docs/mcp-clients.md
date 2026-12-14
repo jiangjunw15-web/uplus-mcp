@@ -229,6 +229,27 @@ cp src/uplus_mcp/courses.example.json config/courses.json
 - `cwd`：`<安装目录>`。
 - `env.UPLUS_CONFIG`：可选，指向个人课程配置文件。
 
+### 4.1 豆包（Doubao 桌面端）
+
+豆包桌面端不读本地 `mcp.json`，连接器在客户端界面里登记，配置随账号保存。
+入口二选一：
+
+- 左侧「插件 · 技能」→ 右上角「添加」→「新建自定义连接器」；
+- 左下角「设置」→「插件 · 技能 · 连接器」→「连接器」标签 →「添加」。
+
+在弹窗里按下表填写（传输类型选 **STDIO**）：
+
+| 字段 | 填写内容 |
+| --- | --- |
+| 服务器名称 | `uplus` |
+| 命令 | `<安装目录>\.venv\Scripts\python.exe`（Windows）；本机示例 `D:\u+小助手\.venv\Scripts\python.exe` |
+| 参数（每行一个） | 第一行 `-m`；第二行 `uplus_mcp.server` |
+| 环境变量（可选） | 名称 `UPLUS_CONFIG`，值 `config/courses.json` |
+
+保存后在「连接器」→「个人」下确认 `uplus` 开关为开启状态。新登记的工具只在
+客户端启动时加载，**重启豆包后在新对话里**才会出现 `uplus_*` / `browse_*`；
+当前已打开的对话不会热更新。
+
 ## 5. 定时巡检（不依赖 MCP 对话）
 
 CLI 只巡检、出报告、导出待答审题包，**不会自动提交作业**；自动提交由 MCP 会话在模型给出答案后执行。

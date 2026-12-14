@@ -54,4 +54,7 @@ maven-package/target
 .v2c/
 .video_agent/
 experiments/
+profiles/
+uplus_work/
+reports/question_images/
 
