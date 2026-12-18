@@ -799,13 +799,45 @@ class PatrolEngine:
 
         hidden = [a.name for a in detail.attachments if not a.href]
         hidden_manual = [a.name for a in detail.manual_links if not a.href]
-        return {
+
+        # If an ONLYOFFICE/linked .docx manual was downloaded, extract its text
+        # so the caller gets the real experiment requirements directly even when
+        # the web page only rendered an iframe shell.
+        manual_extracted = ""
+        for item in downloaded:
+            if item.get("source") != "实验手册":
+                continue
+            from pathlib import Path as _Path
+            p = _Path(str(item.get("path") or ""))
+            if p.suffix.lower() != ".docx" or not p.is_file():
+                continue
+            try:
+                import docx as _docx
+                doc = _docx.Document(str(p))
+                chunks = [para.text.strip() for para in doc.paragraphs if para.text.strip()]
+                for tbl in doc.tables:
+                    for row in tbl.rows:
+                        cells = [c.text.strip().replace("\n", " / ") for c in row.cells]
+                        line = " | ".join(c for c in cells if c)
+                        if line:
+                            chunks.append(line)
+                if chunks:
+                    manual_extracted = "\n".join(chunks)
+                    break
+            except Exception:  # noqa: BLE001 - best-effort docx extraction
+                continue
+
+        req_text = op.collect_requirements(detail)
+        if manual_extracted and "实验目的" not in req_text and "实验内容" not in req_text:
+            req_text = f"{req_text}\n\n{manual_extracted}".strip() if req_text else manual_extracted
+
+        result = {
             "course_id": course_id,
             "exp_id": exp_id,
             "stu_exp_id": stu_exp_id,
             "name": detail.name,
             "material": detail.material,
-            "requirements": op.collect_requirements(detail)[:6000],
+            "requirements": req_text[:6000],
             "downloaded": downloaded,
             "errors": errors,
             # Tabs whose content could not be read. Previously these failures
@@ -824,6 +856,41 @@ class PatrolEngine:
                 "unavailable_materials。"
             ),
         }
+        if manual_extracted:
+            result["manual_extracted_text"] = manual_extracted[:6000]
+        return result
+
+    def withdraw_experiment(self, course_id: str, exp_id: str,
+                            stu_exp_id: str) -> dict:
+        """Withdraw an already-submitted experiment (account-guarded)."""
+        self._guard_account()
+        op = self._experiment_operator()
+        return op.withdraw_experiment(course_id, exp_id, stu_exp_id)
+
+    def submit_experiment(
+        self,
+        course_id: str,
+        exp_id: str,
+        stu_exp_id: str,
+        *,
+        result_file: str = "",
+        report_html: str = "",
+        withdraw_if_submitted: bool = False,
+        submit: bool = True,
+    ) -> dict:
+        """Upload an experiment artifact and/or fill the online CKEditor report,
+        then optionally submit (account-guarded)."""
+        self._guard_account()
+        op = self._experiment_operator()
+        return op.submit_experiment(
+            course_id,
+            exp_id,
+            stu_exp_id,
+            result_file=result_file,
+            report_html=report_html,
+            withdraw_if_submitted=withdraw_if_submitted,
+            submit=submit,
+        )
 
     def _homework_question_details(self, task: HomeworkTask) -> list[Question]:
         """Full question details for one homework, API-only (no page open).

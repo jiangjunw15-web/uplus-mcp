@@ -229,8 +229,25 @@ class BrowserSession:
             except PWTimeout:
                 pass
             return page
-        page.goto(target, wait_until="domcontentloaded",
-                  timeout=timeout_ms)
+        try:
+            page.goto(target, wait_until="domcontentloaded",
+                      timeout=timeout_ms)
+        except Exception as exc:
+            # U+ SPA home/authorize routes occasionally fire a client-side
+            # redirect while Playwright's goto is in flight, interrupting it.
+            # Let the competing navigation settle and retry once if needed.
+            if "interrupted by another navigation" not in str(exc).lower():
+                raise
+            try:
+                page.wait_for_load_state(
+                    "domcontentloaded", timeout=min(timeout_ms, 8000))
+            except PWTimeout:
+                pass
+            time.sleep(0.3)
+            if (not self._same_document_url(page.url, target)
+                    and "login" not in (page.url or "").lower()):
+                page.goto(target, wait_until="domcontentloaded",
+                          timeout=timeout_ms)
         if settle:
             # Best-effort settle only. ``goto(domcontentloaded)`` already
             # returned; every workflow caller (``_await_page_state``,

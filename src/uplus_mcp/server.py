@@ -263,7 +263,8 @@ async def uplus_download_experiment_materials(
     """Download an experiment's materials from **all** sources.
 
     Downloads every attachment from the 实验附件 tab, every file link from
-    the 实验手册 tab, and every matching file from the course 资料 section
+    the 实验手册 tab (including ONLYOFFICE embedded .docx manuals discovered
+    via viewUrl), and every matching file from the course 资料 section
     (recursing into folders). The best template across all sources is
     identified and reported in ``template`` / ``template_source``.
 
@@ -274,6 +275,47 @@ async def uplus_download_experiment_materials(
     """
     return await _thread.run_async(
         _dispatch("download_experiment_materials", course_id, exp_id, stu_exp_id)
+    )
+
+
+@mcp.tool()
+async def uplus_withdraw_experiment(
+    course_id: str, exp_id: str, stu_exp_id: str
+) -> dict:
+    """Withdraw a submitted experiment so its artifact or online report can be replaced."""
+    return await _thread.run_async(
+        _dispatch("withdraw_experiment", course_id, exp_id, stu_exp_id)
+    )
+
+
+@mcp.tool()
+async def uplus_submit_experiment(
+    course_id: str,
+    exp_id: str,
+    stu_exp_id: str,
+    result_file: str = "",
+    report_html: str = "",
+    withdraw_if_submitted: bool = False,
+    submit: bool = True,
+) -> dict:
+    """Upload an experiment artifact (ZIP/DOCX/PDF) and/or fill the online
+    CKEditor experiment report, then optionally submit.
+
+    ``result_file`` must live inside ``allowed_io_paths`` / ``UPLUS_ALLOWED_PATHS``.
+    When the experiment is already submitted, this tool refuses to overwrite it
+    unless ``withdraw_if_submitted=True`` is explicitly passed.
+    """
+    return await _thread.run_async(
+        _dispatch(
+            "submit_experiment",
+            course_id,
+            exp_id,
+            stu_exp_id,
+            result_file=result_file,
+            report_html=report_html,
+            withdraw_if_submitted=withdraw_if_submitted,
+            submit=submit,
+        )
     )
 
 

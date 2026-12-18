@@ -13,6 +13,17 @@
 
 > **新用户 / AI 助手先读 [rename.md](rename.md)**：那是一份分步引导剧本，写清了从环境检查、安装、注册客户端、三种登录方式（自己/代登录 → 登录方式 → 登录信息 三窗口问答）、巡检、客观题作答到人工接管的每一步该调用什么工具、向用户说什么、成功信号与失败回退。
 
+## 0.8.22 版本更新（实验全流程闭环 + ONLYOFFICE 手册解析 + 导航竞争容错）
+
+在连续跑完 11 个真实课程实验的全流程后，针对实战暴露的三处短板进行无破坏性增强，原有所有工具签名与行为保持 100% 兼容：
+
+- **SPA 并发跳转容错（`browser.open`）**：U+ 首页/鉴权页偶发在 `page.goto` 尚未返回时触发前端路由重定向，抛出 `Navigation ... is interrupted by another navigation`。`BrowserSession.open` 现会自动等待并发导航落定并在必要时重试一次，避免 `uplus_login` 等调用偶发失败。
+- **ONLYOFFICE 嵌入实验手册自动提取与成果物识别（`uplus_read_experiment_detail` / `uplus_download_experiment_materials`）**：
+  - `submitted_files` 同时解析「实验报告：…」与「成果物：…」文件名并自动剔除尾部「删除/重新上传/下载/撤回」按钮字样。
+  - 当实验手册通过 ONLYOFFICE iframe 展示且页面没有 `<a>` 链接时，自动从同源 `/api/attachment/attachments/{id}/viewUrl` 发现签名 `.docx` 链接加入 `manual_links`；`uplus_download_experiment_materials` 下载后自动提取 `.docx` 段落与表格正文写入 `manual_extracted_text` 并补全 `requirements`。
+- **补齐实验提交闭环工具（`uplus_withdraw_experiment`、`uplus_submit_experiment`）**：新增受账号绑定守卫与 `allowed_io_paths` 路径白名单保护的实验撤回与提交工具，支持一键上传成果物附件、写入在线富文本（CKEditor）实验报告并提交确认；若实验已提交，默认拒绝覆盖，仅在显式传入 `withdraw_if_submitted=True` 时先撤回再重交。
+- **测试**：585 项通过（575 + 新增 10 项回归测试 `tests/test_v0822_fixes.py`）。
+
 ## 0.8.21 版本更新（修复落上 main，从 main 重新发布）
 
 0.8.20 就带着九处修复发布出去了，但当时修复只在分支上：GitHub 的 `main` 和本机工作副本都还停在 0.8.19，复验按 `main` 跑，看到的自然是旧代码（它引用的 `config.py:205`、`journal.py:65-67`、`daily_patrol.py:86-93` 正是 0.8.19 的位置）。本版把修复提交合进 `main`，并从 `main` 重新发布一次，让「最新版本 = main = 修复后的代码」指向同一份内容。

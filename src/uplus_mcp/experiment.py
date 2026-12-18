@@ -196,9 +196,19 @@ class ExperimentOperator:
             detail.deadline = m_dl.group(1)
             detail.deadline_ms = utils.parse_cn_datetime(detail.deadline)
 
-        # submitted files
-        m_files = re.findall(r"实验报告[：:]\s*([^\n]+?)(?=下载|撤回|$)", text)
-        detail.submitted_files = [f.strip() for f in m_files if f.strip()]
+        # submitted files (both 「实验报告：...」 and 「成果物：...」 rows)
+        m_files = re.findall(
+            r"(?:实验报告|成果物)[：:]\s*([^\n]+?)(?=删除|重新上传|下载|撤回|$)",
+            text,
+        )
+        seen_files: set[str] = set()
+        submitted_files: list[str] = []
+        for raw_f in m_files:
+            cleaned = raw_f.strip()
+            if cleaned and cleaned not in seen_files:
+                seen_files.add(cleaned)
+                submitted_files.append(cleaned)
+        detail.submitted_files = submitted_files
 
         # download links for the submitted file(s), captured while the
         # 实验提交物 tab is still showing (before the tab switches below)
@@ -265,6 +275,11 @@ class ExperimentOperator:
                 detail.manual_links.append(
                     Attachment(name=str(a.get("name", "")), href=str(a.get("href", "")))
                 )
+            # ONLYOFFICE embedded manuals expose their signed .docx URL via
+            # /api/attachment/attachments/{id}/viewUrl rather than an <a> tag.
+            # Probe performance entries best-effort so callers can download the
+            # real manual document automatically.
+            self._append_onlyoffice_manual_links(page, detail.manual_links)
         except Exception as exc:  # noqa: BLE001 - record which tab was unreadable
             detail.tab_errors["实验手册"] = utils.redact_secrets(str(exc))
 
@@ -314,6 +329,272 @@ class ExperimentOperator:
         if not result:
             raise UplusError(f"找不到标签页：{label}")
         time.sleep(1.2)  # wait for tab content to load
+
+    @staticmethod
+    def _append_onlyoffice_manual_links(
+        page: Page, manual_links: list[Attachment],
+    ) -> None:
+        """Best-effort discovery of ONLYOFFICE embedded manual .docx links.
+
+        When an experiment manual is rendered inside an ONLYOFFICE iframe, the
+        page contains no ``<a>`` download link; instead the SPA fetches
+        ``/api/attachment/attachments/{id}/viewUrl`` which returns a signed
+        document URL and ``originFileName``. This helper reads those URLs from
+        the browser's own session so ``download_experiment_materials`` can save
+        the manual locally. Failures are swallowed so page stubs and layouts
+        without ONLYOFFICE stay unaffected.
+        """
+        try:
+            items = page.evaluate(r"""
+                async () => {
+                    if (typeof performance === 'undefined' ||
+                        typeof performance.getEntriesByType !== 'function' ||
+                        typeof fetch !== 'function') {
+                        return [];
+                    }
+                    const viewUrls = Array.from(new Set(
+                        performance.getEntriesByType('resource')
+                            .map(e => (e && e.name) ? String(e.name) : '')
+                            .filter(u => /\/api\/attachment\/attachments\/[^/?#]+\/viewUrl/i.test(u))
+                    ));
+                    const out = [];
+                    for (const vu of viewUrls) {
+                        try {
+                            const resp = await fetch(vu, {credentials: 'include'});
+                            if (!resp || !resp.ok) continue;
+                            const body = await resp.json();
+                            const data = (body && body.data) ? body.data : body;
+                            if (data && data.url) {
+                                out.push({
+                                    name: String(data.originFileName || data.name || '实验手册.docx').trim(),
+                                    href: String(data.url),
+                                });
+                            }
+                        } catch (_) {}
+                    }
+                    return out;
+                }
+            """) or []
+        except Exception:  # noqa: BLE001 - best-effort helper
+            return
+
+        existing_hrefs = {a.href for a in manual_links if a.href}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            href = str(item.get("href") or "").strip()
+            name = str(item.get("name") or "实验手册.docx").strip()
+            if not href or href in existing_hrefs:
+                continue
+            try:
+                safe_href = utils.safe_navigation_url(href)
+            except ValueError:
+                continue
+            existing_hrefs.add(safe_href)
+            manual_links.append(Attachment(name=name, href=safe_href))
+
+    # ------------------------------------------------------------------ #
+    # experiment submission & withdrawal (write operations)
+    # ------------------------------------------------------------------ #
+    def withdraw_experiment(self, course_id: str, exp_id: str,
+                            stu_exp_id: str, *, timeout_ms: int = 15_000) -> dict:
+        """Withdraw an already-submitted experiment so it can be re-uploaded."""
+        page = self.open_detail(course_id, exp_id, stu_exp_id)
+        text = page.inner_text("body")
+        if "撤回" not in text and ("未提交" in text or "待提交" in text):
+            return {
+                "withdrawn": False,
+                "already_unsubmitted": True,
+                "status": "未提交",
+                "course_id": course_id,
+                "exp_id": exp_id,
+                "message": "该实验当前处于未提交状态，无需撤回。",
+            }
+
+        clicked = page.evaluate(r"""
+            () => {
+                const btn = Array.from(document.querySelectorAll('button'))
+                    .find(b => (b.innerText || '').trim() === '撤回');
+                if (!btn) return false;
+                btn.click();
+                return true;
+            }
+        """)
+        if not clicked:
+            raise UplusError("未在实验页面找到「撤回」按钮，该实验可能不允许撤回或已批改。")
+
+        time.sleep(0.5)
+        page.evaluate(r"""
+            () => {
+                const btns = Array.from(document.querySelectorAll(
+                    '.el-message-box__btns button, .el-dialog__footer button'
+                ));
+                const ok = btns.find(b => {
+                    const t = (b.innerText || '').replace(/\s+/g, '');
+                    return t === '确定' && (b.offsetWidth || b.offsetHeight);
+                });
+                if (ok) ok.click();
+            }
+        """)
+
+        deadline = time.monotonic() + max(timeout_ms, 1000) / 1000
+        while time.monotonic() < deadline:
+            ready = page.evaluate(r"""
+                () => {
+                    const hasUpload = !!document.querySelector(
+                        'div.newBigDataunSubmit-upload input[type=file], input[type=file]'
+                    );
+                    const txt = document.body ? (document.body.innerText || '') : '';
+                    return hasUpload && (txt.includes('未提交') || txt.includes('待提交'));
+                }
+            """)
+            if ready:
+                return {
+                    "withdrawn": True,
+                    "already_unsubmitted": False,
+                    "status": "未提交",
+                    "course_id": course_id,
+                    "exp_id": exp_id,
+                    "message": "实验已撤回，现可重新上传成果物或编辑在线实验报告。",
+                }
+            time.sleep(0.3)
+        raise UplusError("点击撤回后等待超时，页面未切换为未提交状态，请手动核对。")
+
+    def submit_experiment(
+        self,
+        course_id: str,
+        exp_id: str,
+        stu_exp_id: str,
+        *,
+        result_file: str = "",
+        report_html: str = "",
+        withdraw_if_submitted: bool = False,
+        submit: bool = True,
+        timeout_ms: int = 20_000,
+    ) -> dict:
+        """Upload an experiment artifact and/or fill the online CKEditor report,
+        then optionally submit.
+
+        ``result_file`` is confined to ``config.allowed_io_paths`` via
+        :func:`utils.resolve_io_path`. When the experiment is already submitted,
+        the call refuses unless ``withdraw_if_submitted=True``.
+        """
+        safe_path: Optional[Path] = None
+        if result_file:
+            safe_path = utils.resolve_io_path(
+                result_file, self.config.allowed_io_paths)
+            if not safe_path.is_file():
+                raise UplusError(f"成果物文件不存在：{safe_path}")
+        if not safe_path and not report_html and not submit:
+            raise UplusError("请至少提供 result_file、report_html 或 submit=True。")
+
+        page = self.open_detail(course_id, exp_id, stu_exp_id)
+        body = page.inner_text("body")
+        withdrew_first = False
+        if "已提交" in body and "未提交" not in body:
+            if not withdraw_if_submitted:
+                return {
+                    "submitted": False,
+                    "status": "已提交",
+                    "course_id": course_id,
+                    "exp_id": exp_id,
+                    "message": "该实验当前已提交；如需替换请传入 withdraw_if_submitted=True。",
+                }
+            self.withdraw_experiment(course_id, exp_id, stu_exp_id, timeout_ms=timeout_ms)
+            withdrew_first = True
+
+        uploaded_name = ""
+        if safe_path is not None:
+            selector = "div.newBigDataunSubmit-upload input[type=file]"
+            loc = page.locator(selector)
+            if not loc.count():
+                selector = "input[type=file]"
+                loc = page.locator(selector)
+            if not loc.count():
+                raise UplusError("未找到成果物文件上传控件（input[type=file]）。")
+            loc.first.set_input_files(str(safe_path))
+            uploaded_name = safe_path.name
+            time.sleep(1.2)
+
+        report_len = 0
+        if report_html:
+            # Open the online CKEditor if not already open.
+            page.evaluate(r"""
+                () => {
+                    if (document.querySelector('.ck-editor__editable')) return;
+                    const btn = Array.from(document.querySelectorAll('button'))
+                        .find(b => (b.innerText || '').trim() === '编辑');
+                    if (btn) btn.click();
+                }
+            """)
+            ed_deadline = time.monotonic() + min(max(timeout_ms, 2000), 15_000) / 1000
+            editor_ready = False
+            while time.monotonic() < ed_deadline:
+                editor_ready = bool(page.evaluate(r"""
+                    () => {
+                        const ed = document.querySelector('.ck-editor__editable');
+                        return !!(ed && ed.ckeditorInstance &&
+                            typeof ed.ckeditorInstance.setData === 'function');
+                    }
+                """))
+                if editor_ready:
+                    break
+                time.sleep(0.3)
+            if not editor_ready:
+                raise UplusError("未检测到在线实验报告富文本编辑器（CKEditor），无法写入 report_html。")
+
+            report_len = int(page.evaluate(r"""
+                (html) => {
+                    const ed = document.querySelector('.ck-editor__editable');
+                    ed.ckeditorInstance.setData(html);
+                    return (ed.ckeditorInstance.getData() || '').length;
+                }
+            """, report_html) or 0)
+            time.sleep(0.5)
+            page.evaluate(r"""
+                () => {
+                    const btn = Array.from(document.querySelectorAll('button'))
+                        .find(b => (b.innerText || '').trim() === '退出编辑');
+                    if (btn) btn.click();
+                }
+            """)
+            time.sleep(0.8)
+
+        submitted_ok = False
+        if submit:
+            clicked = page.evaluate(r"""
+                () => {
+                    const btn = Array.from(document.querySelectorAll('button'))
+                        .find(b => (b.innerText || '').trim() === '提交');
+                    if (!btn || btn.disabled || btn.className.includes('is-disabled')) {
+                        return false;
+                    }
+                    btn.click();
+                    return true;
+                }
+            """)
+            if not clicked:
+                raise UplusError("未找到可用的「提交」按钮，请检查是否缺少必交成果物或实验报告。")
+
+            sub_deadline = time.monotonic() + max(timeout_ms, 2000) / 1000
+            while time.monotonic() < sub_deadline:
+                txt = page.inner_text("body")
+                if "已提交" in txt and (not uploaded_name or uploaded_name in txt):
+                    submitted_ok = True
+                    break
+                time.sleep(0.4)
+            if not submitted_ok:
+                raise UplusError("点击提交后未确认页面切换为「已提交」，请核对页面状态。")
+
+        return {
+            "submitted": submitted_ok,
+            "status": "已提交" if submitted_ok else "未提交",
+            "course_id": course_id,
+            "exp_id": exp_id,
+            "withdrew_first": withdrew_first,
+            "uploaded_file": uploaded_name,
+            "report_html_length": report_len,
+        }
 
     # ------------------------------------------------------------------ #
     # extract exp_id / stu_exp_id from list page

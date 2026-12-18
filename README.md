@@ -13,6 +13,17 @@ MCP server for the QingSoft U+ learning platform **with a built-in generic brows
 See [README.zh.md](README.zh.md) for the full Chinese guide, and [rename.md](rename.md)
 for the step-by-step script an AI agent follows when onboarding a new user.
 
+## What's new in 0.8.22
+
+Field-tested across an 11-experiment course end-to-end; fixes three real friction points and completes the experiment workflow while keeping every existing tool and contract unchanged.
+
+- **SPA navigation-interruption resilience (`browser.open`).** U+ home and authorize routes occasionally trigger a client-side redirect while Playwright's `goto` is still in flight (`Navigation to ... is interrupted by another navigation`). `BrowserSession.open` now catches that transient interruption, waits for the competing navigation to settle, and retries once when needed.
+- **ONLYOFFICE embedded manual & artifact detection (`experiment.read_detail` / `uplus_download_experiment_materials`).**
+  - `read_detail` now extracts both `实验报告：` and `成果物：` filenames into `submitted_files` (stripping trailing action labels such as `删除`/`重新上传`).
+  - When an experiment manual is rendered inside an ONLYOFFICE iframe without an `<a>` tag, `read_detail` probes the page's `/api/attachment/attachments/{id}/viewUrl` entries to append the signed `.docx` link to `manual_links`; `uplus_download_experiment_materials` downloads it and automatically extracts its `.docx` text into `manual_extracted_text` / `requirements`.
+- **New experiment submission tools (`uplus_withdraw_experiment`, `uplus_submit_experiment`).** Account-guarded, path-confined tools to withdraw a submitted experiment, upload an artifact (`ZIP`/`DOCX`/`PDF`), write formatted HTML into the online CKEditor report, and submit with confirmation polling. Refuses to overwrite an already-submitted experiment unless `withdraw_if_submitted=True` is passed explicitly.
+- **Tests.** 585 pass (575 + 10 new regression tests in `tests/test_v0822_fixes.py`).
+
 ## What's new in 0.8.21
 
 The 0.8.20 fixes were published but only on a branch: GitHub's `main` and a
